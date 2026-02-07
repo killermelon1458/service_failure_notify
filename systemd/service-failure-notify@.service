@@ -3,5 +3,4 @@ Description=Notify on failure of %i
 
 [Service]
 Type=oneshot
-ExecStart=/home/obtuse/bin/notify-systemd-failures.sh %i
-
+ExecStart=/mnt/usb/git/service_failure_notify/scripts/notify-systemd-failures.sh %i

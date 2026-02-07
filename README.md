@@ -1,41 +1,75 @@
-# service_failure_notify
+# PiKVM Service Failure Notify
 
-## Purpose
+Email notifications for systemd service failures on **PiKVM**, implemented in a way that respects PiKVM’s **read‑only OS model**, avoids global Python installs, and cleanly integrates with native systemd semantics.
 
-`service_failure_notify` provides **automatic email notifications when a systemd service fails**.
-
-It is designed for **infrastructure-level reliability** on the `obtuse` host, where silent failures are unacceptable. When a service enters the `failed` state, this system captures failure metadata and sends a structured email alert.
-
-This project is intentionally small and explicit. It does one thing: **turn systemd failures into email alerts**.
+This project is intentionally boring, explicit, and infrastructure‑grade.
 
 ---
 
-## High-Level Design
+## What This Is
 
-There is **no global systemd failure hook** on Ubuntu that fires when *any* service fails. As a result, failure notifications must be wired **per service**.
+A small, reusable notification stack that sends **one email per service failure** using:
 
-This project implements a reusable, templated mechanism:
+* systemd `OnFailure=` hooks
+* a templated oneshot notifier unit
+* a USB‑backed shell script
+* a USB‑backed Python virtualenv
+* a hardened, dependency‑free email library (`PythonEmailNotify`)
+
+There is **no polling**, **no cron**, **no background daemon**, and **no global state**.
+
+---
+
+## What This Is Not
+
+This project is **not**:
+
+* A monitoring system
+* A retry engine
+* A mail queue
+* A health checker
+* A replacement for Prometheus / Alertmanager
+
+It exists solely to make **service failures loud and visible** on a PiKVM appliance.
+
+---
+
+## Design Constraints (PiKVM‑Specific)
+
+PiKVM has unique operational constraints that this project explicitly respects:
+
+* Root filesystem is normally **read‑only**
+* OS should be treated as an **appliance**, not a general server
+* All mutable code and secrets live on **external USB storage**
+* Global Python installs are discouraged
+
+This implementation was built around those constraints from the start.
+
+---
+
+## High‑Level Architecture
 
 ```
-failed.service
+<custom service>.service
    └── OnFailure=service-failure-notify@%n.service
 
-service-failure-notify@.service
+service-failure-notify@.service   (systemd, OS-level)
    └── notify-systemd-failures.sh <failed-unit>
 
-notify-systemd-failures.sh
-   └── python_email_notify.EmailSender → email
+notify-systemd-failures.sh        (USB-backed)
+   └── PythonEmailNotify (venv) → SMTP
 ```
 
 Key properties:
 
-* Uses native systemd features (`OnFailure=` + templated units)
-* Does not interfere with normal service execution
-* Failure notifications are best-effort and **never block systemd**
+* `%n` expands to the exact unit name that failed
+* One failure → one email
+* No scanning of global failure state
+* The notifier itself never causes a failure cascade
 
 ---
 
-## Repository Contents
+## Repository Layout
 
 ```
 service_failure_notify/
@@ -43,76 +77,103 @@ service_failure_notify/
 │   └── notify-systemd-failures.sh
 ├── systemd/
 │   └── service-failure-notify@.service
-├── docs/
+├── .venv/                       # USB-backed Python virtualenv
 ├── README.md
-└── .gitignore
 ```
 
-### scripts/notify-systemd-failures.sh
-
-The notifier script executed when a service fails.
-
-Responsibilities:
-
-* Accept the failed unit name as an argument
-* Collect failure metadata using `systemctl show` / `systemctl status`
-* Source environment variables
-* Send a single alert email
-
-This script is expected to be installed to:
+This repository is expected to live at:
 
 ```
-/home/obtuse/bin/notify-systemd-failures.sh
+/mnt/usb/git/service_failure_notify
 ```
+
+Paths are **hard-coded intentionally** to avoid ambiguity under systemd.
 
 ---
 
-### systemd/service-failure-notify@.service
+## Components
 
-A **templated oneshot systemd unit** that invokes the notifier script.
+### 1. systemd Notifier Unit
 
-Key behavior:
-
-* `%i` expands to the failed unit name
-* Not enabled directly
-* Invoked automatically via `OnFailure=`
-
-Installed location:
+**Installed to:**
 
 ```
 /etc/systemd/system/service-failure-notify@.service
 ```
 
----
+```ini
+[Unit]
+Description=Notify on failure of %i
 
-## Dependency: PythonEmailNotify
-
-Email delivery is handled by the shared Python package:
-
-**PythonEmailNotify**
-[https://github.com/killermelon1458/PythonEmailNotify](https://github.com/killermelon1458/PythonEmailNotify)
-
-This project **does not vendor or modify** the email library. It depends on it being installed as a proper Python package.
-
-### Required import
-
-```python
-from python_email_notify import EmailSender
+[Service]
+Type=oneshot
+ExecStart=/mnt/usb/git/service_failure_notify/scripts/notify-systemd-failures.sh %i
 ```
 
-### Why this matters
+This unit:
 
-* systemd services run with a minimal environment
-* relying on relative imports or repo-local paths will break
-* PythonEmailNotify **must be installed** so it is importable system-wide
+* Is never enabled
+* Is never started manually
+* Runs only when triggered via `OnFailure=`
 
 ---
 
-## Environment Variables (Required)
+### 2. Notification Script
 
-Email credentials are provided exclusively via environment variables.
+**Location:**
 
-Required variables:
+```
+/mnt/usb/git/service_failure_notify/scripts/notify-systemd-failures.sh
+```
+
+Responsibilities:
+
+* Accept the failed unit name as an argument
+* Load email credentials from a USB‑backed env file
+* Query systemd for failure metadata
+* Send exactly one email
+
+Important details:
+
+* Uses an explicit Python interpreter from a virtualenv
+* Auto‑exports env vars for child processes
+* Always exits cleanly
+* Never blocks systemd
+
+---
+
+### 3. Python Environment
+
+**Virtualenv:**
+
+```
+/mnt/usb/git/service_failure_notify/.venv
+```
+
+**Dependency:**
+
+* [`PythonEmailNotify`](https://github.com/killermelon1458/PythonEmailNotify)
+
+Installed in **editable mode** so updates take effect immediately after `git pull`.
+
+No global Python packages are installed on PiKVM.
+
+---
+
+### 4. Email Configuration
+
+**Authoritative env file:**
+
+```
+/mnt/usb/scripts/pikvm_obtuse_watchdog.env
+```
+
+Used by both:
+
+* the PiKVM watchdog
+* this failure notification system
+
+Variables:
 
 ```
 OBTUSE_SMTP_SERVER
@@ -122,59 +183,53 @@ OBTUSE_EMAIL_PASSWORD
 OBTUSE_EMAIL_DEFAULT_RECIPIENT
 ```
 
-### Root execution context
-
-Failure notifications are triggered by systemd and typically run as **root**.
-
-Therefore, credentials **must be readable by root**.
-
-Canonical locations:
-
-```
-/home/obtuse/.config/obtuse/env     # user copy
-/root/.config/obtuse/env            # root copy
-```
-
-Recommended permissions:
-
-```
-/root/.config/obtuse        700
-/root/.config/obtuse/env    600
-```
-
-The notifier script explicitly sources this file.
+Secrets remain USB‑scoped and are never written to the OS filesystem.
 
 ---
 
-## Installation
+## Installing on PiKVM
 
-### 1. Install the notifier script
+### 1. Clone the repository
 
-```bash
-install -m 755 scripts/notify-systemd-failures.sh /home/obtuse/bin/notify-systemd-failures.sh
+```
+cd /mnt/usb/git
+git clone <repo-url> service_failure_notify
 ```
 
-### 2. Install the systemd unit
+### 2. Create the virtualenv
 
-```bash
-install -m 644 systemd/service-failure-notify@.service /etc/systemd/system/service-failure-notify@.service
+```
+cd /mnt/usb/git/service_failure_notify
+python3 -m venv .venv
 ```
 
-### 3. Reload systemd
+### 3. Install PythonEmailNotify
 
-```bash
+```
+. .venv/bin/activate
+pip install -e /mnt/usb/git/PythonEmailNotify
+deactivate
+```
+
+### 4. Install the systemd unit
+
+```
+rw
+install -m 644 systemd/service-failure-notify@.service \
+  /etc/systemd/system/service-failure-notify@.service
 systemctl daemon-reload
+ro
 ```
 
 ---
 
-## Wiring a Service Into Notifications
+## Wiring a Custom Service into Notifications
 
-Any service that should send an email on failure must explicitly opt in.
+All **user‑authored services** should opt in to failure notifications.
 
-Edit the service:
+This is done with a drop‑in override (never by editing the base unit file).
 
-```bash
+```
 systemctl edit <service>.service
 ```
 
@@ -185,45 +240,77 @@ Add:
 OnFailure=service-failure-notify@%n.service
 ```
 
-There is **no global fallback**. Each service must declare this.
+Then reload:
+
+```
+systemctl daemon-reload
+```
+
+---
+
+## Example: Watchdog Service
+
+The PiKVM watchdog service is wired as:
+
+```
+watchdog.service
+  └── OnFailure=service-failure-notify@watchdog.service
+```
+
+If the watchdog fails:
+
+* The notifier runs immediately
+* One email is sent
+* No retry loops occur
 
 ---
 
 ## Testing
 
-A minimal failure test:
+The system was validated using an intentional failure service:
 
-```bash
-systemctl start <service-that-exits-nonzero>.service
-```
+* Target service entered `failed`
+* Notifier unit ran
+* Email delivered
+* Notifier exited cleanly
+* No journal spam
 
-Expected behavior:
-
-* Target service enters `failed`
-* `service-failure-notify@<unit>.service` runs
-* An email arrives containing:
-
-  * unit name
-  * failure result
-  * exit code
-  * systemd state
-
-Verification commands:
-
-```bash
-systemctl status <unit>.service --no-pager
-systemctl status service-failure-notify@<unit>.service --no-pager
-journalctl -u service-failure-notify@<unit>.service --no-pager
-```
+The notification script was also tested manually outside systemd.
 
 ---
 
-## Design Principles
+## Operational Rules
 
-* systemd-first (no cron)
-* Explicit wiring; no magic
-* Best-effort notifications
-* No secrets in repos
-* Small, auditable surface area
+* All custom services must include `OnFailure=` wiring
+* Vendor / PiKVM core services are not modified
+* Notification logic must remain USB‑backed
+* Root filesystem must return to read‑only after changes
+* Silent failure is unacceptable
 
-This repository exists to make failures **visible**, not to hide complexity.
+---
+
+## Branching Model
+
+This PiKVM‑specific implementation lives on the:
+
+```
+pikvm
+```
+
+branch.
+
+The branch exists to:
+
+* Allow PiKVM‑specific paths and constraints
+* Avoid polluting generic Linux implementations
+* Preserve appliance‑style assumptions
+
+---
+
+## License
+
+MIT License.
+
+---
+
+**End of README**
